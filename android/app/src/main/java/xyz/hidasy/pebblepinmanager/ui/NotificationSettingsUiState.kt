@@ -39,10 +39,14 @@ data class NotificationSettingsUiState(
     val autoPins: List<SentPinRecord> = emptyList(),
     val zoneId: ZoneId = ZoneId.systemDefault(),
     val deletingPinId: String? = null,
+    val isDeletingAllAutoPins: Boolean = false,
     val pinActionFeedback: SendFeedback? = null,
 ) {
     val autoPinCount: Int
         get() = autoPins.size
+
+    val isDeletingAutoPins: Boolean
+        get() = deletingPinId != null || isDeletingAllAutoPins
 
     val isDevModeEffectivelyEnabled: Boolean
         get() = isDevModeAvailable && settings.isDevModeEnabled

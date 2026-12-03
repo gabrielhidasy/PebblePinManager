@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.NotificationsOff
@@ -59,6 +60,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -67,6 +69,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -81,6 +84,15 @@ import xyz.hidasy.pebblepinmanager.domain.PinIcon
 import xyz.hidasy.pebblepinmanager.domain.TimelineTimestampFormatter
 import xyz.hidasy.pebblepinmanager.notifications.AppNotificationRuleConfig
 import xyz.hidasy.pebblepinmanager.notifications.NotificationRegexRule
+
+internal object NotificationSettingsTags {
+    const val DELETE_ALL_AUTO_PINS_BUTTON = "notification_settings_delete_all_auto_pins_button"
+    const val DELETE_ALL_AUTO_PINS_DIALOG = "notification_settings_delete_all_auto_pins_dialog"
+    const val CONFIRM_DELETE_ALL_AUTO_PINS_BUTTON = "notification_settings_confirm_delete_all_auto_pins"
+    const val CANCEL_DELETE_ALL_AUTO_PINS_BUTTON = "notification_settings_cancel_delete_all_auto_pins"
+}
+
+private const val MAX_VISIBLE_AUTO_PINS = 10
 
 @Composable
 fun NotificationSettingsRoute(
@@ -137,6 +149,7 @@ fun NotificationSettingsRoute(
         onDefaultBackgroundColorSelected = viewModel::onDefaultBackgroundColorSelected,
         onEditAutoPin = onEditAutoPin,
         onDeleteAutoPin = viewModel::deleteAutoPin,
+        onDeleteAllAutoPins = viewModel::deleteAllAutoPins,
         onOpenSettings = onOpenSettings,
         bottomBar = bottomBar,
         modifier = modifier,
@@ -182,12 +195,14 @@ fun NotificationSettingsScreen(
     onDefaultBackgroundColorSelected: (PinAccentColor?) -> Unit,
     onEditAutoPin: (SentPinRecord) -> Unit = {},
     onDeleteAutoPin: (String) -> Unit = {},
+    onDeleteAllAutoPins: () -> Unit = {},
     onOpenSettings: () -> Unit = {},
     bottomBar: @Composable () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val scrollState = rememberScrollState()
     var pinPendingDeleteId by rememberSaveable { mutableStateOf<String?>(null) }
+    var showDeleteAllAutoPinsConfirm by rememberSaveable { mutableStateOf(false) }
     var editingAppRulesPackage by rememberSaveable { mutableStateOf<String?>(null) }
     var editingGlobalRule by remember { mutableStateOf<NotificationRegexRule?>(null) }
     var isAddingGlobalRule by remember { mutableStateOf(false) }
@@ -196,7 +211,13 @@ fun NotificationSettingsScreen(
     val pinPendingDelete = pinPendingDeleteId?.let { pendingId ->
         uiState.autoPins.firstOrNull { it.id == pendingId }
     }
-    val isDeletingPin = uiState.deletingPinId != null
+    val isDeletingPin = uiState.isDeletingAutoPins
+
+    LaunchedEffect(uiState.autoPins.isEmpty()) {
+        if (uiState.autoPins.isEmpty()) {
+            showDeleteAllAutoPinsConfirm = false
+        }
+    }
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
@@ -256,6 +277,7 @@ fun NotificationSettingsScreen(
                 isBusy = isDeletingPin,
                 onEditAutoPin = onEditAutoPin,
                 onRequestDeleteAutoPin = { record -> pinPendingDeleteId = record.id },
+                onRequestDeleteAllAutoPins = { showDeleteAllAutoPinsConfirm = true },
             )
 
             AutoPinBehaviorCard(
@@ -381,6 +403,43 @@ fun NotificationSettingsScreen(
         )
     }
 
+    if (showDeleteAllAutoPinsConfirm && uiState.autoPins.isNotEmpty()) {
+        val count = uiState.autoPins.size
+        val pinLabel = if (count == 1) "auto-pin" else "auto-pins"
+        AlertDialog(
+            modifier = Modifier.testTag(NotificationSettingsTags.DELETE_ALL_AUTO_PINS_DIALOG),
+            onDismissRequest = { showDeleteAllAutoPinsConfirm = false },
+            title = { Text("Delete All Auto-Pins?") },
+            text = {
+                Text(
+                    "Remove all $count $pinLabel from your Pebble Timeline and recent auto-pin history? Manual and remote feed pins will not be affected.",
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showDeleteAllAutoPinsConfirm = false
+                        onDeleteAllAutoPins()
+                    },
+                    colors = ButtonDefaults.textButtonColors(
+                        contentColor = MaterialTheme.colorScheme.error,
+                    ),
+                    modifier = Modifier.testTag(NotificationSettingsTags.CONFIRM_DELETE_ALL_AUTO_PINS_BUTTON),
+                ) {
+                    Text("Delete All")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showDeleteAllAutoPinsConfirm = false },
+                    modifier = Modifier.testTag(NotificationSettingsTags.CANCEL_DELETE_ALL_AUTO_PINS_BUTTON),
+                ) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
+
     if (notificationAccessDisclosure.isVisible) {
         NotificationAccessDisclosureDialog(
             includeDevModeDisclosure = uiState.isDevModeAvailable,
@@ -399,6 +458,7 @@ private fun RecentAutoPinsSection(
     isBusy: Boolean,
     onEditAutoPin: (SentPinRecord) -> Unit,
     onRequestDeleteAutoPin: (SentPinRecord) -> Unit,
+    onRequestDeleteAllAutoPins: () -> Unit,
 ) {
     val autoPins = uiState.autoPins
     OutlinedCard(modifier = Modifier.fillMaxWidth()) {
@@ -406,11 +466,46 @@ private fun RecentAutoPinsSection(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text(
-                text = "Recent Auto-Pins (${autoPins.size})",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Recent Auto-Pins (${autoPins.size})",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f),
+                )
+                if (autoPins.isNotEmpty() || uiState.isDeletingAllAutoPins) {
+                    TextButton(
+                        onClick = onRequestDeleteAllAutoPins,
+                        enabled = !isBusy,
+                        colors = ButtonDefaults.textButtonColors(
+                            contentColor = MaterialTheme.colorScheme.error,
+                        ),
+                        modifier = Modifier.testTag(NotificationSettingsTags.DELETE_ALL_AUTO_PINS_BUTTON),
+                    ) {
+                        if (uiState.isDeletingAllAutoPins) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("Deleting...", maxLines = 1)
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.DeleteSweep,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("Delete All", maxLines = 1)
+                        }
+                    }
+                }
+            }
 
             uiState.pinActionFeedback?.let { feedback ->
                 FeedbackBanner(feedback = feedback)
@@ -445,7 +540,7 @@ private fun RecentAutoPinsSection(
                 }
             }
 
-            autoPins.take(10).forEachIndexed { index, record ->
+            autoPins.take(MAX_VISIBLE_AUTO_PINS).forEachIndexed { index, record ->
                 if (index > 0) {
                     HorizontalDivider()
                 }
@@ -566,6 +661,14 @@ private fun RecentAutoPinsSection(
                         }
                     }
                 }
+            }
+
+            if (autoPins.size > MAX_VISIBLE_AUTO_PINS) {
+                Text(
+                    text = "Showing the $MAX_VISIBLE_AUTO_PINS most recent of ${autoPins.size} auto-pins.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
     }

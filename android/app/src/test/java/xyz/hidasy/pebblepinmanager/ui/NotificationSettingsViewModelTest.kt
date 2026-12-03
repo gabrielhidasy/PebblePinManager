@@ -1,5 +1,6 @@
 package xyz.hidasy.pebblepinmanager.ui
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -589,10 +590,359 @@ class NotificationSettingsViewModelTest {
         assertFalse(freshRepo.getSettings().isDevModeEnabled)
         assertFalse(freshVm.uiState.value.isDevModeEffectivelyEnabled)
     }
+
+    @Test
+    fun `deleteAllAutoPins removes all auto-pins, preserves manual and remote pins, and syncs once`() = runTest {
+        val autoPins = (1..12).map { index ->
+            SentPinRecord(
+                id = "ppm-notif-$index",
+                title = "Auto Pin $index",
+                startTimeMillis = 1_700_000_000_000L + index * 1_000L,
+                source = EventSource.NOTIFICATION.name,
+                sourceKey = "0|com.example.app|$index|null|1000",
+                sentAtMillis = 1_700_000_000_000L + index * 1_000L,
+            )
+        }
+        val manualPin = SentPinRecord(
+            id = "ppm-manual-keep",
+            title = "Dentist",
+            startTimeMillis = 1_700_000_000_000L,
+            source = EventSource.MANUAL.name,
+            sentAtMillis = 1_700_000_050_000L,
+        )
+        val remotePin = SentPinRecord(
+            id = "ppm-remote-keep",
+            title = "Team Standup",
+            startTimeMillis = 1_700_000_000_000L,
+            source = EventSource.REMOTE_URL.name,
+            sourceKey = "remote-feed:feed-1",
+            sentAtMillis = 1_700_000_060_000L,
+        )
+        var syncTriggered = 0
+        val pinSender = FakeNotifTimelinePinSender()
+        val sentPinRepo = FakeNotifSentPinRepository(autoPins + manualPin + remotePin)
+        val vm = NotificationSettingsViewModel(
+            settingsRepository = FakeNotificationSettingsRepository(),
+            accessStatusChecker = object : NotificationAccessStatusChecker {
+                override fun isNotificationAccessEnabled(): Boolean = true
+            },
+            installedAppsProvider = FakeInstalledAppsProvider(emptyList()),
+            sentPinRepository = sentPinRepo,
+            pinSender = pinSender,
+            clock = fixedClock,
+            onPinsChanged = { syncTriggered++ },
+        )
+        advanceUntilIdle()
+
+        assertEquals(12, vm.uiState.value.autoPinCount)
+
+        vm.deleteAllAutoPins()
+        advanceUntilIdle()
+
+        assertEquals(autoPins.map { it.id }, pinSender.deletedPinIds)
+        assertEquals(1, syncTriggered)
+        autoPins.forEach { assertNull(sentPinRepo.getPinById(it.id)) }
+        assertNotNull(sentPinRepo.getPinById("ppm-manual-keep"))
+        assertNotNull(sentPinRepo.getPinById("ppm-remote-keep"))
+
+        val state = vm.uiState.value
+        assertTrue(state.autoPins.isEmpty())
+        assertEquals(0, state.autoPinCount)
+        assertFalse(state.isDeletingAllAutoPins)
+        assertFalse(state.isDeletingAutoPins)
+        val feedback = state.pinActionFeedback as? SendFeedback.Success
+        assertNotNull(feedback)
+        assertEquals("All auto-pins deleted from Pebble Timeline", feedback?.headline)
+        assertTrue(feedback?.details?.contains("12 auto-pins") == true)
+    }
+
+    @Test
+    fun `deleteAllAutoPins reports Simulated Timeline copy in watchless mode`() = runTest {
+        val autoPin = SentPinRecord(
+            id = "ppm-notif-sim-1",
+            title = "Sim Event",
+            startTimeMillis = 1_700_000_000_000L,
+            source = EventSource.NOTIFICATION.name,
+            sentAtMillis = 1_700_000_000_000L,
+        )
+        val pinSender = FakeNotifTimelinePinSender(
+            companionStatus = PebbleCompanionStatus.SimulatedNoWatch,
+        )
+        val vm = NotificationSettingsViewModel(
+            settingsRepository = FakeNotificationSettingsRepository(),
+            accessStatusChecker = object : NotificationAccessStatusChecker {
+                override fun isNotificationAccessEnabled(): Boolean = true
+            },
+            installedAppsProvider = FakeInstalledAppsProvider(emptyList()),
+            sentPinRepository = FakeNotifSentPinRepository(listOf(autoPin)),
+            pinSender = pinSender,
+            clock = fixedClock,
+        )
+        advanceUntilIdle()
+
+        vm.deleteAllAutoPins()
+        advanceUntilIdle()
+
+        val feedback = vm.uiState.value.pinActionFeedback as? SendFeedback.Success
+        assertNotNull(feedback)
+        assertEquals("All auto-pins deleted from Simulated Timeline", feedback?.headline)
+        assertTrue(feedback?.details?.contains("1 auto-pin") == true)
+        assertTrue(feedback?.details?.contains("Simulated Timeline") == true)
+    }
+
+    @Test
+    fun `deleteAllAutoPins handles all-stale and mixed timeline plus stale deletions`() = runTest {
+        val pin1 = SentPinRecord(
+            id = "ppm-notif-1",
+            title = "Event 1",
+            startTimeMillis = 1_700_000_000_000L,
+            source = EventSource.NOTIFICATION.name,
+            sentAtMillis = 1_700_000_002_000L,
+        )
+        val pin2 = SentPinRecord(
+            id = "ppm-notif-2",
+            title = "Event 2",
+            startTimeMillis = 1_700_000_000_000L,
+            source = EventSource.NOTIFICATION.name,
+            sentAtMillis = 1_700_000_001_000L,
+        )
+
+        // All stale
+        val staleVm = NotificationSettingsViewModel(
+            settingsRepository = FakeNotificationSettingsRepository(),
+            accessStatusChecker = object : NotificationAccessStatusChecker {
+                override fun isNotificationAccessEnabled(): Boolean = true
+            },
+            installedAppsProvider = FakeInstalledAppsProvider(emptyList()),
+            sentPinRepository = FakeNotifSentPinRepository(listOf(pin1, pin2)),
+            pinSender = FakeNotifTimelinePinSender(
+                deleteHandler = { id -> PinDeleteResult.UnknownPin(id) },
+            ),
+            clock = fixedClock,
+        )
+        advanceUntilIdle()
+        staleVm.deleteAllAutoPins()
+        advanceUntilIdle()
+
+        assertTrue(staleVm.uiState.value.autoPins.isEmpty())
+        val staleFeedback = staleVm.uiState.value.pinActionFeedback as? SendFeedback.Success
+        assertNotNull(staleFeedback)
+        assertEquals("All auto-pins removed from history", staleFeedback?.headline)
+        assertTrue(staleFeedback?.details?.contains("2 auto-pins") == true)
+
+        // Mixed timeline + stale
+        val mixedVm = NotificationSettingsViewModel(
+            settingsRepository = FakeNotificationSettingsRepository(),
+            accessStatusChecker = object : NotificationAccessStatusChecker {
+                override fun isNotificationAccessEnabled(): Boolean = true
+            },
+            installedAppsProvider = FakeInstalledAppsProvider(emptyList()),
+            sentPinRepository = FakeNotifSentPinRepository(listOf(pin1, pin2)),
+            pinSender = FakeNotifTimelinePinSender(
+                deleteHandler = { id ->
+                    if (id == "ppm-notif-1") PinDeleteResult.Success(id) else PinDeleteResult.UnknownPin(id)
+                },
+            ),
+            clock = fixedClock,
+        )
+        advanceUntilIdle()
+        mixedVm.deleteAllAutoPins()
+        advanceUntilIdle()
+
+        assertTrue(mixedVm.uiState.value.autoPins.isEmpty())
+        val mixedFeedback = mixedVm.uiState.value.pinActionFeedback as? SendFeedback.Success
+        assertNotNull(mixedFeedback)
+        assertEquals("All auto-pins deleted from Pebble Timeline", mixedFeedback?.headline)
+        assertTrue(mixedFeedback?.details?.contains("1 from your Pebble Timeline") == true)
+        assertTrue(mixedFeedback?.details?.contains("1 stale from local history") == true)
+    }
+
+    @Test
+    fun `deleteAllAutoPins fails fast and preserves local records on fatal companion errors`() = runTest {
+        val pin1 = SentPinRecord(
+            id = "ppm-notif-1",
+            title = "Event 1",
+            startTimeMillis = 1_700_000_000_000L,
+            source = EventSource.NOTIFICATION.name,
+            sentAtMillis = 1_700_000_002_000L,
+        )
+        val pin2 = SentPinRecord(
+            id = "ppm-notif-2",
+            title = "Event 2",
+            startTimeMillis = 1_700_000_000_000L,
+            source = EventSource.NOTIFICATION.name,
+            sentAtMillis = 1_700_000_001_000L,
+        )
+        val failureCases = listOf(
+            PinDeleteResult.NoPebbleApp to "not available",
+            PinDeleteResult.NoPermissions("e4b7c3a1-8f2d-4c6e-9a51-7b3d2e8f1042") to "permission denied",
+            PinDeleteResult.UnsupportedAction to "unsupported",
+        )
+
+        failureCases.forEach { (deleteResult, expectedHeadlineFragment) ->
+            var syncTriggered = 0
+            val pinSender = FakeNotifTimelinePinSender(deleteResult = deleteResult)
+            val sentPinRepo = FakeNotifSentPinRepository(listOf(pin1, pin2))
+            val vm = NotificationSettingsViewModel(
+                settingsRepository = FakeNotificationSettingsRepository(),
+                accessStatusChecker = object : NotificationAccessStatusChecker {
+                    override fun isNotificationAccessEnabled(): Boolean = true
+                },
+                installedAppsProvider = FakeInstalledAppsProvider(emptyList()),
+                sentPinRepository = sentPinRepo,
+                pinSender = pinSender,
+                clock = fixedClock,
+                onPinsChanged = { syncTriggered++ },
+            )
+            advanceUntilIdle()
+
+            vm.deleteAllAutoPins()
+            advanceUntilIdle()
+
+            // Stops after first pin instead of spamming companion IPC
+            assertEquals(listOf("ppm-notif-1"), pinSender.deletedPinIds)
+            assertEquals(0, syncTriggered)
+            assertEquals(2, vm.uiState.value.autoPins.size)
+            assertFalse(vm.uiState.value.isDeletingAllAutoPins)
+            val feedback = vm.uiState.value.pinActionFeedback as? SendFeedback.Error
+            assertNotNull(feedback)
+            assertTrue(
+                "Expected '${feedback?.headline}' to contain '$expectedHeadlineFragment'",
+                feedback?.headline?.contains(expectedHeadlineFragment, ignoreCase = true) == true,
+            )
+        }
+    }
+
+    @Test
+    fun `deleteAllAutoPins reports partial failure when an unexpected error affects one pin`() = runTest {
+        val pin1 = SentPinRecord(
+            id = "ppm-notif-ok-1",
+            title = "Event 1",
+            startTimeMillis = 1_700_000_000_000L,
+            source = EventSource.NOTIFICATION.name,
+            sentAtMillis = 1_700_000_003_000L,
+        )
+        val pin2 = SentPinRecord(
+            id = "ppm-notif-fail",
+            title = "Event 2",
+            startTimeMillis = 1_700_000_000_000L,
+            source = EventSource.NOTIFICATION.name,
+            sentAtMillis = 1_700_000_002_000L,
+        )
+        val pin3 = SentPinRecord(
+            id = "ppm-notif-ok-2",
+            title = "Event 3",
+            startTimeMillis = 1_700_000_000_000L,
+            source = EventSource.NOTIFICATION.name,
+            sentAtMillis = 1_700_000_001_000L,
+        )
+        var syncTriggered = 0
+        val pinSender = FakeNotifTimelinePinSender(
+            deleteHandler = { id ->
+                if (id == "ppm-notif-fail") {
+                    PinDeleteResult.UnexpectedError("Binder died")
+                } else {
+                    PinDeleteResult.Success(id)
+                }
+            },
+        )
+        val sentPinRepo = FakeNotifSentPinRepository(listOf(pin1, pin2, pin3))
+        val vm = NotificationSettingsViewModel(
+            settingsRepository = FakeNotificationSettingsRepository(),
+            accessStatusChecker = object : NotificationAccessStatusChecker {
+                override fun isNotificationAccessEnabled(): Boolean = true
+            },
+            installedAppsProvider = FakeInstalledAppsProvider(emptyList()),
+            sentPinRepository = sentPinRepo,
+            pinSender = pinSender,
+            clock = fixedClock,
+            onPinsChanged = { syncTriggered++ },
+        )
+        advanceUntilIdle()
+
+        vm.deleteAllAutoPins()
+        advanceUntilIdle()
+
+        assertEquals(listOf("ppm-notif-ok-1", "ppm-notif-fail", "ppm-notif-ok-2"), pinSender.deletedPinIds)
+        assertEquals(1, syncTriggered)
+        assertEquals(listOf("ppm-notif-fail"), vm.uiState.value.autoPins.map { it.id })
+        assertFalse(vm.uiState.value.isDeletingAllAutoPins)
+        val feedback = vm.uiState.value.pinActionFeedback as? SendFeedback.Error
+        assertNotNull(feedback)
+        assertEquals("Partially deleted auto-pins (2 of 3)", feedback?.headline)
+        assertTrue(feedback?.details?.contains("Binder died") == true)
+    }
+
+    @Test
+    fun `deleteAllAutoPins is a no-op when empty and blocks concurrent delete calls while in flight`() = runTest {
+        val emptySender = FakeNotifTimelinePinSender()
+        val emptyVm = NotificationSettingsViewModel(
+            settingsRepository = FakeNotificationSettingsRepository(),
+            accessStatusChecker = object : NotificationAccessStatusChecker {
+                override fun isNotificationAccessEnabled(): Boolean = true
+            },
+            installedAppsProvider = FakeInstalledAppsProvider(emptyList()),
+            sentPinRepository = FakeNotifSentPinRepository(emptyList()),
+            pinSender = emptySender,
+            clock = fixedClock,
+        )
+        advanceUntilIdle()
+
+        emptyVm.deleteAllAutoPins()
+        advanceUntilIdle()
+        assertTrue(emptySender.deletedPinIds.isEmpty())
+        assertNull(emptyVm.uiState.value.pinActionFeedback)
+        assertFalse(emptyVm.uiState.value.isDeletingAllAutoPins)
+
+        // Concurrency guard while deleteAllAutoPins is suspended
+        val gate = CompletableDeferred<Unit>()
+        val pin1 = SentPinRecord(
+            id = "ppm-notif-busy",
+            title = "Busy Pin",
+            startTimeMillis = 1_700_000_000_000L,
+            source = EventSource.NOTIFICATION.name,
+            sentAtMillis = 1_700_000_000_000L,
+        )
+        val busySender = FakeNotifTimelinePinSender(
+            deleteHandler = { id ->
+                gate.await()
+                PinDeleteResult.Success(id)
+            },
+        )
+        val busyVm = NotificationSettingsViewModel(
+            settingsRepository = FakeNotificationSettingsRepository(),
+            accessStatusChecker = object : NotificationAccessStatusChecker {
+                override fun isNotificationAccessEnabled(): Boolean = true
+            },
+            installedAppsProvider = FakeInstalledAppsProvider(emptyList()),
+            sentPinRepository = FakeNotifSentPinRepository(listOf(pin1)),
+            pinSender = busySender,
+            clock = fixedClock,
+        )
+        advanceUntilIdle()
+
+        busyVm.deleteAllAutoPins()
+        assertTrue(busyVm.uiState.value.isDeletingAllAutoPins)
+        assertTrue(busyVm.uiState.value.isDeletingAutoPins)
+
+        // Second deleteAllAutoPins and single deleteAutoPin should be ignored while busy
+        busyVm.deleteAllAutoPins()
+        busyVm.deleteAutoPin("ppm-notif-busy")
+
+        gate.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(listOf("ppm-notif-busy"), busySender.deletedPinIds)
+        assertFalse(busyVm.uiState.value.isDeletingAllAutoPins)
+        assertTrue(busyVm.uiState.value.autoPins.isEmpty())
+    }
 }
 
 private class FakeNotifTimelinePinSender(
     private val deleteResult: PinDeleteResult? = null,
+    private val deleteHandler: (suspend (String) -> PinDeleteResult)? = null,
+    private val companionStatus: PebbleCompanionStatus =
+        PebbleCompanionStatus.Available("coredevices.coreapp", listOf("coredevices.coreapp")),
 ) : TimelinePinSender {
     val deletedPinIds = mutableListOf<String>()
 
@@ -600,11 +950,11 @@ private class FakeNotifTimelinePinSender(
 
     override suspend fun deletePin(pinId: String): PinDeleteResult {
         deletedPinIds += pinId
+        deleteHandler?.let { return it(pinId) }
         return deleteResult ?: PinDeleteResult.Success(pinId)
     }
 
-    override suspend fun getCompanionStatus(): PebbleCompanionStatus =
-        PebbleCompanionStatus.Available("coredevices.coreapp", listOf("coredevices.coreapp"))
+    override suspend fun getCompanionStatus(): PebbleCompanionStatus = companionStatus
 
     override fun observeConnectedWatches(): Flow<List<ConnectedPebbleWatch>> = flowOf(emptyList())
 }

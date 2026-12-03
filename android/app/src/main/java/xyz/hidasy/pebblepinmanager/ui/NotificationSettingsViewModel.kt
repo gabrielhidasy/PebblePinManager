@@ -3,10 +3,12 @@ package xyz.hidasy.pebblepinmanager.ui
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -578,7 +580,7 @@ class NotificationSettingsViewModel(
 
     fun deleteAutoPin(pinId: String) {
         val current = _uiState.value
-        if (current.deletingPinId != null) return
+        if (current.isDeletingAutoPins) return
 
         val sanitizedId = pinId.trim()
         if (sanitizedId.isEmpty()) return
@@ -637,56 +639,218 @@ class NotificationSettingsViewModel(
                     }
                 }
 
-                PinDeleteResult.NoPebbleApp -> {
+                PinDeleteResult.NoPebbleApp,
+                is PinDeleteResult.NoPermissions,
+                PinDeleteResult.UnsupportedAction,
+                is PinDeleteResult.UnexpectedError,
+                -> {
                     _uiState.update {
                         it.copy(
                             deletingPinId = null,
-                            pinActionFeedback = SendFeedback.Error(
-                                headline = "Pebble companion app not available",
-                                details = "Install or open the Core Devices Pebble app (v1.0.7.7+) or microPebble and make sure PebbleKit 2 is reachable.",
-                            ),
-                        )
-                    }
-                }
-
-                is PinDeleteResult.NoPermissions -> {
-                    _uiState.update {
-                        it.copy(
-                            deletingPinId = null,
-                            pinActionFeedback = SendFeedback.Error(
-                                headline = "Companion app permission denied",
-                                details = "The Pebble companion app rejected timeline delete access for watchapp UUID ${result.watchappUuid}. Verify the watchapp's package.json authorizes this Android package.",
-                            ),
-                        )
-                    }
-                }
-
-                PinDeleteResult.UnsupportedAction -> {
-                    _uiState.update {
-                        it.copy(
-                            deletingPinId = null,
-                            pinActionFeedback = SendFeedback.Error(
-                                headline = "Timeline deletion unsupported by installed Pebble app",
-                                details = "Update your Core Devices Pebble app or microPebble to a version supporting PebbleKit Android 2 timeline deletion.",
-                            ),
-                        )
-                    }
-                }
-
-                is PinDeleteResult.UnexpectedError -> {
-                    _uiState.update {
-                        it.copy(
-                            deletingPinId = null,
-                            pinActionFeedback = SendFeedback.Error(
-                                headline = "Failed to delete timeline pin",
-                                details = result.message,
-                            ),
+                            pinActionFeedback = toDeleteErrorFeedback(result),
                         )
                     }
                 }
             }
         }
     }
+
+    fun deleteAllAutoPins() {
+        val current = _uiState.value
+        if (current.isDeletingAutoPins) return
+
+        _uiState.update {
+            it.copy(
+                isDeletingAllAutoPins = true,
+                pinActionFeedback = null,
+            )
+        }
+
+        viewModelScope.launch {
+            try {
+                val targets = sentPinRepository.observeSentPins().first().filter { it.isAutoPin }
+                if (targets.isEmpty()) {
+                    _uiState.update { it.copy(isDeletingAllAutoPins = false) }
+                    return@launch
+                }
+
+                var deletedFromTimelineCount = 0
+                var removedStaleCount = 0
+                var unexpectedErrorCount = 0
+                var firstUnexpectedErrorMessage: String? = null
+                var fatalError: PinDeleteResult? = null
+
+                for (record in targets) {
+                    when (val result = pinSender.deletePin(record.id)) {
+                        is PinDeleteResult.Success -> {
+                            sentPinRepository.deletePinRecord(record.id)
+                            deletedFromTimelineCount++
+                        }
+
+                        is PinDeleteResult.UnknownPin -> {
+                            sentPinRepository.deletePinRecord(record.id)
+                            removedStaleCount++
+                        }
+
+                        PinDeleteResult.NoPebbleApp,
+                        is PinDeleteResult.NoPermissions,
+                        PinDeleteResult.UnsupportedAction,
+                        -> {
+                            fatalError = result
+                            break
+                        }
+
+                        is PinDeleteResult.UnexpectedError -> {
+                            unexpectedErrorCount++
+                            if (firstUnexpectedErrorMessage == null) {
+                                firstUnexpectedErrorMessage = result.message
+                            }
+                        }
+                    }
+                }
+
+                val totalRemoved = deletedFromTimelineCount + removedStaleCount
+                if (totalRemoved > 0) {
+                    notifyPinsChanged()
+                }
+
+                val feedback: SendFeedback = when {
+                    fatalError == null && unexpectedErrorCount == 0 -> {
+                        val isSimulated =
+                            pinSender.getCompanionStatus() is PebbleCompanionStatus.SimulatedNoWatch
+                        when {
+                            deletedFromTimelineCount > 0 && removedStaleCount == 0 -> {
+                                val countLabel = formatAutoPinCount(deletedFromTimelineCount)
+                                SendFeedback.Success(
+                                    pinId = DELETE_ALL_AUTO_PINS_FEEDBACK_ID,
+                                    headline = if (isSimulated) {
+                                        "All auto-pins deleted from Simulated Timeline"
+                                    } else {
+                                        "All auto-pins deleted from Pebble Timeline"
+                                    },
+                                    details = if (isSimulated) {
+                                        "Removed $countLabel from the Simulated Timeline and local history."
+                                    } else {
+                                        "Removed $countLabel from your Pebble Timeline and local history."
+                                    },
+                                )
+                            }
+
+                            deletedFromTimelineCount == 0 -> {
+                                SendFeedback.Success(
+                                    pinId = DELETE_ALL_AUTO_PINS_FEEDBACK_ID,
+                                    headline = "All auto-pins removed from history",
+                                    details = if (removedStaleCount == 1) {
+                                        "1 auto-pin was no longer present in the Pebble companion app and has been removed from local history."
+                                    } else {
+                                        "$removedStaleCount auto-pins were no longer present in the Pebble companion app and have been removed from local history."
+                                    },
+                                )
+                            }
+
+                            else -> {
+                                val totalLabel = formatAutoPinCount(totalRemoved)
+                                SendFeedback.Success(
+                                    pinId = DELETE_ALL_AUTO_PINS_FEEDBACK_ID,
+                                    headline = if (isSimulated) {
+                                        "All auto-pins deleted from Simulated Timeline"
+                                    } else {
+                                        "All auto-pins deleted from Pebble Timeline"
+                                    },
+                                    details = if (isSimulated) {
+                                        "Removed $totalLabel ($deletedFromTimelineCount from the Simulated Timeline, $removedStaleCount stale from local history)."
+                                    } else {
+                                        "Removed $totalLabel ($deletedFromTimelineCount from your Pebble Timeline, $removedStaleCount stale from local history)."
+                                    },
+                                )
+                            }
+                        }
+                    }
+
+                    fatalError != null && totalRemoved == 0 -> toDeleteErrorFeedback(fatalError)
+
+                    fatalError != null -> {
+                        val fatalFeedback = toDeleteErrorFeedback(fatalError)
+                        SendFeedback.Error(
+                            headline = "Partially deleted auto-pins ($totalRemoved of ${targets.size})",
+                            details = "Removed ${formatAutoPinCount(totalRemoved)}, then stopped: ${fatalFeedback.headline}. Remaining auto-pins were kept in local history.",
+                        )
+                    }
+
+                    totalRemoved == 0 -> {
+                        val reason = firstUnexpectedErrorMessage ?: "Unknown companion error"
+                        SendFeedback.Error(
+                            headline = "Failed to delete auto-pins",
+                            details = if (unexpectedErrorCount == 1) {
+                                reason
+                            } else {
+                                "Failed to delete ${formatAutoPinCount(unexpectedErrorCount)} ($reason). Local history was kept intact."
+                            },
+                        )
+                    }
+
+                    else -> {
+                        val reason = firstUnexpectedErrorMessage ?: "Unknown companion error"
+                        SendFeedback.Error(
+                            headline = "Partially deleted auto-pins ($totalRemoved of ${targets.size})",
+                            details = "Removed ${formatAutoPinCount(totalRemoved)}, but $unexpectedErrorCount failed ($reason). Failed auto-pins remain in local history.",
+                        )
+                    }
+                }
+
+                _uiState.update {
+                    it.copy(
+                        isDeletingAllAutoPins = false,
+                        pinActionFeedback = feedback,
+                    )
+                }
+            } catch (e: CancellationException) {
+                _uiState.update { it.copy(isDeletingAllAutoPins = false) }
+                throw e
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isDeletingAllAutoPins = false,
+                        pinActionFeedback = SendFeedback.Error(
+                            headline = "Failed to delete auto-pins",
+                            details = e.message ?: "An unexpected error occurred while deleting auto-pins.",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    private fun toDeleteErrorFeedback(result: PinDeleteResult): SendFeedback.Error {
+        return when (result) {
+            PinDeleteResult.NoPebbleApp -> SendFeedback.Error(
+                headline = "Pebble companion app not available",
+                details = "Install or open the Core Devices Pebble app (v1.0.7.7+) or microPebble and make sure PebbleKit 2 is reachable.",
+            )
+
+            is PinDeleteResult.NoPermissions -> SendFeedback.Error(
+                headline = "Companion app permission denied",
+                details = "The Pebble companion app rejected timeline delete access for watchapp UUID ${result.watchappUuid}. Verify the watchapp's package.json authorizes this Android package.",
+            )
+
+            PinDeleteResult.UnsupportedAction -> SendFeedback.Error(
+                headline = "Timeline deletion unsupported by installed Pebble app",
+                details = "Update your Core Devices Pebble app or microPebble to a version supporting PebbleKit Android 2 timeline deletion.",
+            )
+
+            is PinDeleteResult.UnexpectedError -> SendFeedback.Error(
+                headline = "Failed to delete timeline pin",
+                details = result.message,
+            )
+
+            is PinDeleteResult.Success,
+            is PinDeleteResult.UnknownPin,
+            -> error("Expected delete error result, got $result")
+        }
+    }
+
+    private fun formatAutoPinCount(count: Int): String =
+        if (count == 1) "1 auto-pin" else "$count auto-pins"
 
     private fun upsertRuleInList(
         rules: List<NotificationRegexRule>,
@@ -725,6 +889,7 @@ class NotificationSettingsViewModel(
 
     companion object {
         private const val PREVIEW_GLOBAL_PACKAGE = "com.example.preview"
+        private const val DELETE_ALL_AUTO_PINS_FEEDBACK_ID = "delete-all-auto-pins"
     }
 }
 
